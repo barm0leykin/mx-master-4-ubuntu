@@ -2,6 +2,8 @@
 
 Установка [Logitech MX Master 4](https://www.logitech.com/ru-ru/products/combos/mx-master-4-wireless-mouse.html) «на максимум» на Ubuntu 22.04 (KDE Plasma, X11) без Logitech Options+.
 
+На других версиях Ubuntu пока не проверял.
+
 Что получается в итоге:
 
 - **жестовая кнопка** (под большим пальцем): вверх/вниз — все окна / сетка столов, влево/вправо — Alt+Tab, короткое нажатие — меню приложений;
@@ -27,7 +29,7 @@
 ## Установка
 
 ```bash
-git clone <этот-репозиторий> && cd mx-master-4-ubuntu
+git clone https://github.com/barm0leykin/mx-master-4-ubuntu.git && cd mx-master-4-ubuntu
 bash install.sh          # спросит sudo один раз; повторный запуск безопасен
 ```
 

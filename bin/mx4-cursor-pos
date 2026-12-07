@@ -8,7 +8,8 @@ haptic-кнопке не открывается. Сервис делает дв�
 
   1. Патчит ~/.config/kando/session/kwin_scripts/get-info.js (Kando перезаписывает его при
      каждом своём старте): если workspace.cursorPos нет, скрипт лишь передаёт сервису
-     заголовок и класс активного окна (D-Bus org.mx4.CursorPos.Trigger).
+     заголовок, класс активного окна и рабочие области экранов (D-Bus
+     org.mx4.CursorPos.Trigger).
   2. По Trigger узнаёт позицию курсора и сам вызывает menu.kando.Kando.sendWMInfo — то, что
      в родном скрипте делает сам KWin.
 
@@ -21,12 +22,20 @@ haptic-кнопке не открывается. Сервис делает дв�
 (overlay); KWin сам присылает wl_pointer.enter с координатами внутри той поверхности, где
 стоит курсор. Глобальные координаты = zxdg_output.logical_position + локальные.
 
+Компенсация смещения меню. Окно Kando в Wayland позиционирует KWin: он центрирует окно
+размером с весь output в рабочей области экрана (без панелей). Kando же считает экраном
+весь output (Electron в Wayland о панелях не знает) и рисует пирог относительно его угла —
+при панели внизу пирог получался на полпанели выше курсора. Скрипт в KWin передаёт рабочие
+области всех экранов (clientArea), а сервис сдвигает координаты, переданные Kando, на
+смещение окна (menu_position).
+
 В X11-сессии сервис сразу завершается: там Kando работает родным X11-бэкендом.
 Запускается обёрткой ~/.local/bin/kando (systemctl --user start --no-block), юнит
 mx4-cursor-pos.service. Журнал: journalctl --user -u mx4-cursor-pos.
 
 Проверка руками: mx4-cursor-pos --probe   (один замер позиции, без D-Bus).
 """
+import json
 import os
 import re
 import select
@@ -43,17 +52,20 @@ PROBE_TIMEOUT = 0.6   # у Kando на весь диалог со скрипто�
 POLL_SECONDS = 1      # как часто смотреть, не перезаписал ли Kando get-info.js
 NAMESPACE = "mx4-cursor-probe"
 MARKER = "mx4-cursor-pos"
-PATCH_TAG = MARKER + " v3"   # менять при изменении шаблона — сервис заново патчит файл
+PATCH_TAG = MARKER + " v4"   # менять при изменении шаблона — сервис заново патчит файл
 NEEDLE = "workspace.cursorPos.x, workspace.cursorPos.y"
 
 PATCHED_TEMPLATE = """\
-// mx4-cursor-pos v3: помощник меню Kando в Wayland на KWin < 5.25.
+// mx4-cursor-pos v4: помощник меню Kando в Wayland на KWin < 5.25.
 // 1) В KWin 5.24 нет workspace.cursorPos (родной скрипт Kando падает с "Cannot read
 //    property 'x' of undefined").
 // 2) В KWin 5 resourceClass — ArrayBuffer (QByteArray): как есть он уходит в D-Bus как
 //    'ay', а Kando ждёт 'ssii' и отвергает вызов (UnknownMethod). Поэтому String().
 // 3) Kando останавливает скрипт сразу после run(), поэтому ответ нельзя ждать здесь:
 //    сервис mx4-cursor-pos сам найдёт курсор и сам вызовет sendWMInfo.
+// 4) Окно Kando позиционирует KWin: центрирует его в рабочей области экрана (без панелей),
+//    а Kando рисует пирог относительно угла экрана — пирог оказывался смещён от курсора.
+//    Поэтому передаём сервису рабочие области всех экранов, он компенсирует сдвиг.
 // Kando перезаписывает этот файл при каждом своём старте; сервис патчит его заново.
 var mx4_caption = workspace.__ACTIVE__ ? workspace.__ACTIVE__.caption : "";
 var mx4_class = workspace.__ACTIVE__ ? String(workspace.__ACTIVE__.resourceClass) : "";
@@ -63,7 +75,15 @@ if (workspace.cursorPos !== undefined) {
            mx4_caption, mx4_class, workspace.cursorPos.x, workspace.cursorPos.y,
            function () { console.log('Kando: Successfully transmitted the data.'); });
 } else {
-  callDBus('%s', '%s', '%s', 'Trigger', mx4_caption, mx4_class, function () {});
+  var mx4_areas = [];
+  try {
+    for (var i = 0; i < workspace.numScreens; i++) {
+      var a = workspace.clientArea(KWin.PlacementArea, i, workspace.currentDesktop);
+      mx4_areas.push([a.x, a.y, a.width, a.height]);
+    }
+  } catch (e) {}
+  callDBus('%s', '%s', '%s', 'Trigger', mx4_caption, mx4_class, JSON.stringify(mx4_areas),
+           function () {});
 }
 console.log('Kando: Received data request.');
 """ % (BUS_NAME, OBJECT_PATH, IFACE)
@@ -81,7 +101,9 @@ class ProbeError(Exception):
 
 
 def probe_cursor(timeout=PROBE_TIMEOUT):
-    """Позиция курсора (x, y) в глобальных координатах layout; бросает ProbeError."""
+    """Позиция курсора; при неудаче бросает ProbeError. Возвращает словарь:
+      x, y — позиция курсора в глобальных координатах layout;
+      out  — name, x, y, w, h: логический прямоугольник output, где стоит курсор."""
     from pywayland.client import Display
     from pywayland.protocol.wayland import WlCompositor, WlOutput, WlSeat, WlShm
     from pywayland.protocol.xdg_output_unstable_v1 import ZxdgOutputManagerV1
@@ -114,24 +136,23 @@ def probe_cursor(timeout=PROBE_TIMEOUT):
         outputs = []
         for name, version in advertised["wl_output"]:
             out = registry.bind(name, WlOutput, min(version, 3))
-            o = {"out": out, "lx": None, "ly": None, "lw": None, "lh": None, "scale": 1}
+            o = {"out": out, "name": None, "lx": None, "ly": None, "lw": None, "lh": None, "scale": 1}
             outputs.append(o)
             xdg = xdg_manager.get_xdg_output(out)
             xdg.dispatcher["logical_position"] = lambda p, x, y, o=o: o.update(lx=x, ly=y)
             xdg.dispatcher["logical_size"] = lambda p, w, h, o=o: o.update(lw=w, lh=h)
+            xdg.dispatcher["name"] = lambda p, name, o=o: o.update(name=name)
             out.dispatcher["scale"] = lambda p, s, o=o: o.update(scale=s)
         display.roundtrip()
 
-        result = {}
+        info = {}  # последний wl_pointer.enter: output и локальные координаты курсора
         by_surface = {}
         layers = []
 
         def on_enter(pointer, serial, surface, sx, sy):
             rec = by_surface.get(surface)
             if rec and rec["o"]["lx"] is not None:
-                o = rec["o"]
-                result["x"] = o["lx"] + sx
-                result["y"] = o["ly"] + sy
+                info.update(o=rec["o"], sx=sx, sy=sy)
 
         seat.get_pointer().dispatcher["enter"] = on_enter
 
@@ -184,12 +205,14 @@ def probe_cursor(timeout=PROBE_TIMEOUT):
             display.dispatch()
 
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and not result:
+        while time.monotonic() < deadline and not info:
             pump(0.05)
 
-        if not result:
+        if not info:
             raise ProbeError("за %.1f с KWin не прислал позицию курсора" % timeout)
-        return int(round(result["x"])), int(round(result["y"]))
+        o = info["o"]
+        return {"x": int(round(o["lx"] + info["sx"])), "y": int(round(o["ly"] + info["sy"])),
+                "out": {"name": o["name"], "x": o["lx"], "y": o["ly"], "w": o["lw"], "h": o["lh"]}}
     except ProbeError:
         raise
     except Exception as e:  # протокольная ошибка/обрыв связи с композитором
@@ -199,6 +222,54 @@ def probe_cursor(timeout=PROBE_TIMEOUT):
             display.disconnect()  # заодно снимает наши слои
         except Exception:
             pass
+
+
+# --- компенсация смещения окна Kando ------------------------------------------
+
+def work_areas(areas_json):
+    """Рабочие области экранов, как их передал скрипт KWin: [[x, y, w, h], ...] или None."""
+    try:
+        areas = json.loads(areas_json)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(areas, list):
+        return None
+    try:
+        areas = [[int(v) for v in a] for a in areas]
+    except (TypeError, ValueError):
+        return None
+    return areas if all(len(a) == 4 for a in areas) else None
+
+
+def work_area_for(out, areas):
+    """Рабочая область того экрана, где стоит курсор. KWin и Wayland нумеруют экраны
+    по-разному, поэтому ищем по геометрии: область должна лежать внутри прямоугольника
+    output. Нет такой — None (без компенсации)."""
+    right, bottom = out["x"] + out["w"], out["y"] + out["h"]
+    for x, y, w, h in areas:
+        if out["x"] <= x and x + w <= right and out["y"] <= y and y + h <= bottom:
+            return {"x": x, "y": y, "w": w, "h": h}
+    return None
+
+
+def menu_position(info, areas):
+    """Какую позицию курсора передать Kando, чтобы пирог встал под настоящий курсор.
+    Kando считает экраном весь output, делает окно размером с него и рисует пирог на
+    переданной позиции внутри окна. А окно центрирует KWin — в рабочей области экрана
+    (areas от clientArea), поэтому при панели внизу окно и пирог оказываются выше.
+    Сдвиг = насколько разъехались начала окна и output. Попутно заполняет info["window"]
+    (ожидаемое начало окна) и info["shift"] (сдвиг; None — без компенсации)."""
+    x, y, o = info["x"], info["y"], info["out"]
+    wa = work_area_for(o, areas) if areas else None
+    info["window"] = info["shift"] = None
+    if wa:
+        window = (wa["x"] + (wa["w"] - o["w"]) / 2, wa["y"] + (wa["h"] - o["h"]) / 2)
+        shift = (o["x"] - int(round(window[0])), o["y"] - int(round(window[1])))
+        info["window"], info["shift"] = window, shift
+        # не вылетать за пределы своего output: иначе Kando выберет соседний монитор
+        x = min(max(x + shift[0], o["x"]), o["x"] + o["w"] - 1)
+        y = min(max(y + shift[1], o["y"]), o["y"] + o["h"] - 1)
+    return x, y
 
 
 # --- патч скрипта Kando --------------------------------------------------------
@@ -269,13 +340,15 @@ def serve():
             super().__init__(bus, OBJECT_PATH)
             self._bus = bus
 
-        @dbus.service.method(IFACE, in_signature="ss", out_signature="")
-        def Trigger(self, caption, window_class):  # pylint: disable=invalid-name
+        @dbus.service.method(IFACE, in_signature="sss", out_signature="")
+        def Trigger(self, caption, window_class, areas_json):  # pylint: disable=invalid-name
             """Вызывает KWin-скрипт Kando. Замер требует свободного KWin, поэтому скрипт
-            вызывает нас асинхронно и не ждёт ответа."""
+            вызывает нас асинхронно и не ждёт ответа. areas_json — рабочие области экранов
+            от KWin ([[x, y, w, h], ...]), чтобы скомпенсировать смещение окна Kando."""
             started = time.monotonic()
             try:
-                x, y = probe_cursor()
+                info = probe_cursor()
+                x, y = menu_position(info, work_areas(areas_json))
             except ProbeError as e:
                 log("Trigger: позиция курсора недоступна: %s" % e)
                 return
@@ -286,16 +359,21 @@ def serve():
             except dbus.DBusException as e:
                 log("Trigger: Kando не принял sendWMInfo (%d, %d): %s" % (x, y, e.get_dbus_message()))
                 return
-            log("Trigger: меню у (%d, %d), '%s' [%s], %.0f мс"
-                % (x, y, caption, window_class, (time.monotonic() - started) * 1000))
+            log("Trigger: курсор (%d, %d) на %s, '%s' [%s], %.0f мс, окно Kando %s, "
+                "Kando передано (%d, %d)"
+                % (info["x"], info["y"], info["out"]["name"], caption, window_class,
+                   (time.monotonic() - started) * 1000,
+                   "(%d, %d)" % info["window"] if info["window"] else "?", x, y))
 
     DBusGMainLoop(set_as_default=True)
     bus = dbus.SessionBus()
+    # Сначала вернуть патч в get-info.js (его могла перезаписать прежняя версия сервиса
+    # или Kando), и только потом отдать имя на шину: иначе KWin вызовет нас со старым шаблоном.
+    patcher = ScriptPatcher(SCRIPT_PATH)
+    patcher.tick()
     # Ссылки обязательны: BusName при сборке мусора освобождает имя на шине
     service = CursorPosService(bus)  # noqa: F841
     bus_name = dbus.service.BusName(BUS_NAME, bus)  # noqa: F841
-    patcher = ScriptPatcher(SCRIPT_PATH)
-    patcher.tick()
     GLib.timeout_add_seconds(POLL_SECONDS, patcher.tick)
     log("запущен: %s, слежу за %s" % (BUS_NAME, SCRIPT_PATH))
     GLib.MainLoop().run()
@@ -305,8 +383,9 @@ def main():
     if "--probe" in sys.argv[1:]:
         try:
             started = time.monotonic()
-            x, y = probe_cursor(float(sys.argv[2]) if len(sys.argv) > 2 else PROBE_TIMEOUT)
-            print("%d %d  (%.0f мс)" % (x, y, (time.monotonic() - started) * 1000))
+            info = probe_cursor(float(sys.argv[2]) if len(sys.argv) > 2 else PROBE_TIMEOUT)
+            print("%d %d  (%.0f мс)  output %s"
+                  % (info["x"], info["y"], (time.monotonic() - started) * 1000, info["out"]["name"]))
             return 0
         except ProbeError as e:
             print("ошибка: %s" % e, file=sys.stderr)
@@ -318,8 +397,8 @@ def main():
 
     # самопроверка при старте: композитор отвечает, слои маппятся
     try:
-        x, y = probe_cursor(1.0)
-        log("самопроверка: курсор в (%d, %d)" % (x, y))
+        info = probe_cursor(1.0)
+        log("самопроверка: курсор в (%d, %d) на %s" % (info["x"], info["y"], info["out"]["name"]))
     except ProbeError as e:
         log("самопроверка не удалась: %s" % e)
         return 1

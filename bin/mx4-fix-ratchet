@@ -3,7 +3,7 @@
 #  - режим трещотки (сбрасывается при сне мыши);
 #  - действие средней кнопки (баг прошивки, Solaar #3046).
 # Запускается таймером systemd --user (mx4-ratchet.timer) и resume-фиксом.
-export DISPLAY=:0
+export DISPLAY="${DISPLAY:-:0}"
 export XAUTHORITY="$HOME/.Xauthority"
 SOLAAR="$HOME/.local/bin/solaar"
 TARGET="Вращение с храповым механизмом"

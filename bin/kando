@@ -5,4 +5,7 @@
 if [ -f "$HOME/lib/conda/lib/libstdc++.so.6.0.36" ]; then
     export LD_PRELOAD="$HOME/lib/conda/lib/libstdc++.so.6.0.36${LD_PRELOAD:+:$LD_PRELOAD}"
 fi
+# В Wayland-сессии меню Kando нужен помощник mx4-cursor-pos (в KWin < 5.25 нет
+# workspace.cursorPos). В X11 юнит сразу завершается. --no-block: не задерживать Kando.
+systemctl --user start --no-block mx4-cursor-pos.service 2>/dev/null || true
 exec "$HOME/Applications/Kando-3.0.1-x86_64.AppImage" "$@"

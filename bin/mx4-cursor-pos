@@ -1,0 +1,332 @@
+#!__HOME__/.local/venvs/solaar/bin/python3
+# -*- coding: utf-8 -*-
+"""mx4-cursor-pos — помощник меню Kando в KDE Wayland на KWin < 5.25 (Ubuntu 22.04, Plasma 5.24).
+
+Родной скрипт Kando берёт позицию курсора из workspace.cursorPos. В KWin 5.24 такого
+свойства нет, скрипт падает ("Cannot read property 'x' of undefined"), и меню по
+haptic-кнопке не открывается. Сервис делает две вещи:
+
+  1. Патчит ~/.config/kando/session/kwin_scripts/get-info.js (Kando перезаписывает его при
+     каждом своём старте): если workspace.cursorPos нет, скрипт лишь передаёт сервису
+     заголовок и класс активного окна (D-Bus org.mx4.CursorPos.Trigger).
+  2. По Trigger узнаёт позицию курсора и сам вызывает menu.kando.Kando.sendWMInfo — то, что
+     в родном скрипте делает сам KWin.
+
+Почему скрипт не делает всё сам: Kando останавливает скрипт сразу после run()
+(startScript(...).then(id => stopScript(id))), поэтому асинхронный ответ в скрипт не успевает.
+А синхронный вызов невозможен: KWin заблокировался бы в ожидании сервиса, а сервису для
+замера нужен сам KWin (обработка layer-shell поверхностей).
+
+Позиция курсора: на каждый output на долю секунды натягивается прозрачный layer-shell
+(overlay); KWin сам присылает wl_pointer.enter с координатами внутри той поверхности, где
+стоит курсор. Глобальные координаты = zxdg_output.logical_position + локальные.
+
+В X11-сессии сервис сразу завершается: там Kando работает родным X11-бэкендом.
+Запускается обёрткой ~/.local/bin/kando (systemctl --user start --no-block), юнит
+mx4-cursor-pos.service. Журнал: journalctl --user -u mx4-cursor-pos.
+
+Проверка руками: mx4-cursor-pos --probe   (один замер позиции, без D-Bus).
+"""
+import os
+import re
+import select
+import sys
+import time
+
+BUS_NAME = "org.mx4.CursorPos"
+OBJECT_PATH = "/org/mx4/CursorPos"
+IFACE = "org.mx4.CursorPos"
+KANDO_BUS_NAME = "menu.kando.Kando"
+KANDO_OBJECT_PATH = "/menu/kando/Kando"
+SCRIPT_PATH = os.path.expanduser("~/.config/kando/session/kwin_scripts/get-info.js")
+PROBE_TIMEOUT = 0.6   # у Kando на весь диалог со скриптом свой таймаут — 1 с
+POLL_SECONDS = 1      # как часто смотреть, не перезаписал ли Kando get-info.js
+NAMESPACE = "mx4-cursor-probe"
+MARKER = "mx4-cursor-pos"
+PATCH_TAG = MARKER + " v3"   # менять при изменении шаблона — сервис заново патчит файл
+NEEDLE = "workspace.cursorPos.x, workspace.cursorPos.y"
+
+PATCHED_TEMPLATE = """\
+// mx4-cursor-pos v3: помощник меню Kando в Wayland на KWin < 5.25.
+// 1) В KWin 5.24 нет workspace.cursorPos (родной скрипт Kando падает с "Cannot read
+//    property 'x' of undefined").
+// 2) В KWin 5 resourceClass — ArrayBuffer (QByteArray): как есть он уходит в D-Bus как
+//    'ay', а Kando ждёт 'ssii' и отвергает вызов (UnknownMethod). Поэтому String().
+// 3) Kando останавливает скрипт сразу после run(), поэтому ответ нельзя ждать здесь:
+//    сервис mx4-cursor-pos сам найдёт курсор и сам вызовет sendWMInfo.
+// Kando перезаписывает этот файл при каждом своём старте; сервис патчит его заново.
+var mx4_caption = workspace.__ACTIVE__ ? workspace.__ACTIVE__.caption : "";
+var mx4_class = workspace.__ACTIVE__ ? String(workspace.__ACTIVE__.resourceClass) : "";
+if (workspace.cursorPos !== undefined) {
+  // KWin >= 5.25 / Plasma 6 — как в родном скрипте Kando
+  callDBus('menu.kando.Kando', '/menu/kando/Kando', 'menu.kando.Kando', 'sendWMInfo',
+           mx4_caption, mx4_class, workspace.cursorPos.x, workspace.cursorPos.y,
+           function () { console.log('Kando: Successfully transmitted the data.'); });
+} else {
+  callDBus('%s', '%s', '%s', 'Trigger', mx4_caption, mx4_class, function () {});
+}
+console.log('Kando: Received data request.');
+""" % (BUS_NAME, OBJECT_PATH, IFACE)
+
+
+def log(msg):
+    sys.stdout.write("%s %s\n" % (time.strftime("%F %T"), msg))
+    sys.stdout.flush()
+
+
+# --- позиция курсора -----------------------------------------------------------
+
+class ProbeError(Exception):
+    pass
+
+
+def probe_cursor(timeout=PROBE_TIMEOUT):
+    """Позиция курсора (x, y) в глобальных координатах layout; бросает ProbeError."""
+    from pywayland.client import Display
+    from pywayland.protocol.wayland import WlCompositor, WlOutput, WlSeat, WlShm
+    from pywayland.protocol.xdg_output_unstable_v1 import ZxdgOutputManagerV1
+    from pywayland.protocol.wlr_layer_shell_unstable_v1 import ZwlrLayerShellV1
+
+    LAYER_OVERLAY, ANCHOR_ALL = 3, 15
+
+    display = Display()
+    display.connect()
+    try:
+        advertised = {}
+        registry = display.get_registry()
+        registry.dispatcher["global"] = (
+            lambda reg, name, interface, version: advertised.setdefault(interface, []).append((name, version)))
+        display.roundtrip()
+
+        def bind(iface, cls, maxver):
+            if iface not in advertised:
+                raise ProbeError("композитор не поддерживает %s" % iface)
+            name, version = advertised[iface][0]
+            return registry.bind(name, cls, min(version, maxver))
+
+        compositor = bind("wl_compositor", WlCompositor, 4)
+        shm = bind("wl_shm", WlShm, 1)
+        seat = bind("wl_seat", WlSeat, 2)
+        layer_shell = bind("zwlr_layer_shell_v1", ZwlrLayerShellV1, 4)
+        xdg_manager = bind("zxdg_output_manager_v1", ZxdgOutputManagerV1, 2)
+
+        # output -> логические координаты (они и есть глобальные в layout)
+        outputs = []
+        for name, version in advertised["wl_output"]:
+            out = registry.bind(name, WlOutput, min(version, 3))
+            o = {"out": out, "lx": None, "ly": None, "lw": None, "lh": None, "scale": 1}
+            outputs.append(o)
+            xdg = xdg_manager.get_xdg_output(out)
+            xdg.dispatcher["logical_position"] = lambda p, x, y, o=o: o.update(lx=x, ly=y)
+            xdg.dispatcher["logical_size"] = lambda p, w, h, o=o: o.update(lw=w, lh=h)
+            out.dispatcher["scale"] = lambda p, s, o=o: o.update(scale=s)
+        display.roundtrip()
+
+        result = {}
+        by_surface = {}
+        layers = []
+
+        def on_enter(pointer, serial, surface, sx, sy):
+            rec = by_surface.get(surface)
+            if rec and rec["o"]["lx"] is not None:
+                o = rec["o"]
+                result["x"] = o["lx"] + sx
+                result["y"] = o["ly"] + sy
+
+        seat.get_pointer().dispatcher["enter"] = on_enter
+
+        def map_layer(rec):
+            surface, o = rec["surface"], rec["o"]
+            w, h, s = rec["w"], rec["h"], o["scale"]
+            if s > 1:
+                # configure может прийти в логических пикселях (по спеке) и в device-пикселях
+                # (так делали старые KWin). HiDPI не проверялся, масштаб 1 — основной случай.
+                if (w, h) != (o["lw"] * s, o["lh"] * s):
+                    w, h = w * s, h * s
+                surface.set_buffer_scale(s)
+            stride = w * 4
+            size = stride * h
+            fd = os.memfd_create(NAMESPACE, os.MFD_CLOEXEC)
+            os.ftruncate(fd, size)  # memfd заполнен нулями = прозрачный ARGB
+            pool = shm.create_pool(fd, size)
+            os.close(fd)
+            surface.attach(pool.create_buffer(0, w, h, stride, 0), 0, 0)  # 0 = ARGB8888
+            surface.damage(0, 0, w, h)
+            surface.commit()
+
+        for o in outputs:
+            surface = compositor.create_surface()
+            layer = layer_shell.get_layer_surface(surface, o["out"], LAYER_OVERLAY, NAMESPACE)
+            rec = {"surface": surface, "o": o, "mapped": False, "w": 0, "h": 0}
+            by_surface[surface] = rec
+            layers.append(rec)
+
+            def on_configure(p, serial, w, h, rec=rec):
+                if not rec["mapped"]:
+                    rec.update(mapped=True, w=w, h=h)
+                    map_layer(rec)
+
+            layer.dispatcher["configure"] = on_configure
+            layer.set_anchor(ANCHOR_ALL)
+            layer.set_exclusive_zone(-1)          # не сдвигать ничьи окна
+            layer.set_keyboard_interactivity(0)   # не забирать клавиатуру
+            surface.commit()                      # первый commit без буфера
+
+        if not layers:
+            raise ProbeError("нет ни одного output")
+
+        def pump(seconds):
+            display.flush()
+            poll = select.poll()
+            poll.register(display.get_fd(), select.POLLIN)
+            if poll.poll(int(seconds * 1000)):
+                display.read()
+            display.dispatch()
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not result:
+            pump(0.05)
+
+        if not result:
+            raise ProbeError("за %.1f с KWin не прислал позицию курсора" % timeout)
+        return int(round(result["x"])), int(round(result["y"]))
+    except ProbeError:
+        raise
+    except Exception as e:  # протокольная ошибка/обрыв связи с композитором
+        raise ProbeError("%s: %s" % (type(e).__name__, e))
+    finally:
+        try:
+            display.disconnect()  # заодно снимает наши слои
+        except Exception:
+            pass
+
+
+# --- патч скрипта Kando --------------------------------------------------------
+
+def patched_script(src):
+    """Пропатченный get-info.js или None, если содержимое не такое, как ждём.
+    Понимает и родной скрипт Kando, и свой старый патч (для обновления шаблона)."""
+    if MARKER not in src and NEEDLE not in src:
+        return None
+    m = re.search(r"workspace\.(activeClient|activeWindow)\b", src)
+    return PATCHED_TEMPLATE.replace("__ACTIVE__", m.group(1) if m else "activeClient")
+
+
+class ScriptPatcher:
+    """Kando перезаписывает get-info.js при каждом старте — возвращаем патч."""
+
+    def __init__(self, path):
+        self.path = path
+        self._stamp = None      # (mtime_ns, size) последней просмотренной версии
+        self._warned = False
+
+    def tick(self):
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            self._stamp = None
+            return True
+        stamp = (st.st_mtime_ns, st.st_size)
+        if stamp != self._stamp:
+            self._check(stamp)
+        return True  # таймер GLib продолжается
+
+    def _check(self, stamp):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                src = f.read()
+        except OSError:
+            return
+        self._stamp = stamp
+        if PATCH_TAG in src:
+            return
+        patched = patched_script(src)
+        if patched is None:
+            if not self._warned:
+                self._warned = True
+                log("ВНИМАНИЕ: get-info.js не похож на скрипт Kando — не патчу (обновился Kando?)")
+            return
+        tmp = os.path.join(os.path.dirname(self.path), ".get-info.js.mx4")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(patched)
+        os.replace(tmp, self.path)  # атомарно: KWin не увидит недописанный файл
+        st = os.stat(self.path)
+        self._stamp = (st.st_mtime_ns, st.st_size)
+        self._warned = False  # если файл снова станет незнакомым — предупредить ещё раз
+        log("get-info.js пропатчен (KWin без workspace.cursorPos)")
+
+
+# --- D-Bus-сервис ---------------------------------------------------------------
+
+def serve():
+    import dbus
+    import dbus.service
+    from dbus.mainloop.glib import DBusGMainLoop
+    from gi.repository import GLib
+
+    class CursorPosService(dbus.service.Object):
+        def __init__(self, bus):
+            super().__init__(bus, OBJECT_PATH)
+            self._bus = bus
+
+        @dbus.service.method(IFACE, in_signature="ss", out_signature="")
+        def Trigger(self, caption, window_class):  # pylint: disable=invalid-name
+            """Вызывает KWin-скрипт Kando. Замер требует свободного KWin, поэтому скрипт
+            вызывает нас асинхронно и не ждёт ответа."""
+            started = time.monotonic()
+            try:
+                x, y = probe_cursor()
+            except ProbeError as e:
+                log("Trigger: позиция курсора недоступна: %s" % e)
+                return
+            try:
+                kando = self._bus.get_object(KANDO_BUS_NAME, KANDO_OBJECT_PATH)
+                kando.sendWMInfo(caption, window_class, x, y,
+                                 dbus_interface=KANDO_BUS_NAME, timeout=1500)
+            except dbus.DBusException as e:
+                log("Trigger: Kando не принял sendWMInfo (%d, %d): %s" % (x, y, e.get_dbus_message()))
+                return
+            log("Trigger: меню у (%d, %d), '%s' [%s], %.0f мс"
+                % (x, y, caption, window_class, (time.monotonic() - started) * 1000))
+
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    # Ссылки обязательны: BusName при сборке мусора освобождает имя на шине
+    service = CursorPosService(bus)  # noqa: F841
+    bus_name = dbus.service.BusName(BUS_NAME, bus)  # noqa: F841
+    patcher = ScriptPatcher(SCRIPT_PATH)
+    patcher.tick()
+    GLib.timeout_add_seconds(POLL_SECONDS, patcher.tick)
+    log("запущен: %s, слежу за %s" % (BUS_NAME, SCRIPT_PATH))
+    GLib.MainLoop().run()
+
+
+def main():
+    if "--probe" in sys.argv[1:]:
+        try:
+            started = time.monotonic()
+            x, y = probe_cursor(float(sys.argv[2]) if len(sys.argv) > 2 else PROBE_TIMEOUT)
+            print("%d %d  (%.0f мс)" % (x, y, (time.monotonic() - started) * 1000))
+            return 0
+        except ProbeError as e:
+            print("ошибка: %s" % e, file=sys.stderr)
+            return 1
+
+    if os.environ.get("XDG_SESSION_TYPE", "") == "x11" or not os.environ.get("WAYLAND_DISPLAY"):
+        log("не Wayland-сессия — Kando работает сам, выхожу")
+        return 0
+
+    # самопроверка при старте: композитор отвечает, слои маппятся
+    try:
+        x, y = probe_cursor(1.0)
+        log("самопроверка: курсор в (%d, %d)" % (x, y))
+    except ProbeError as e:
+        log("самопроверка не удалась: %s" % e)
+        return 1
+
+    serve()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

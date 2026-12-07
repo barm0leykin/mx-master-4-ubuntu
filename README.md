@@ -1,29 +1,30 @@
 # mx-master-4-ubuntu
 
-Установка [Logitech MX Master 4](https://www.logitech.com/ru-ru/products/combos/mx-master-4-wireless-mouse.html) «на максимум» на Ubuntu 22.04 (KDE Plasma, X11) без Logitech Options+.
+Установка [Logitech MX Master 4](https://www.logitech.com/ru-ru/products/combos/mx-master-4-wireless-mouse.html) «на максимум» на Ubuntu 22.04 (KDE Plasma, X11 или Wayland) без Logitech Options+.
 
-На других версиях Ubuntu пока не проверял.
+Проверено на Ubuntu 22.04 / Plasma 5.24.7: в X11 — до добавления Wayland-поддержки, в Wayland — после. На других версиях Ubuntu не проверял.
 
 Что получается в итоге:
 
 - **жестовая кнопка** (под большим пальцем): вверх/вниз — все окна / сетка столов, влево/вправо — Alt+Tab, короткое нажатие — меню приложений;
-- **haptic-кнопка** («Actions Ring»): радиальное меню [Kando](https://github.com/kando-menu/kando) у курсора (~0.3 с), с Terминалом, Файлами, Браузером, Скриншотом (flameshot), подменю «Окна» и «Репозитории» (VS Code с нужными репо);
+- **haptic-кнопка** («Actions Ring»): радиальное меню [Kando](https://github.com/kando-menu/kando) у курсора (~0.3 с), с Терминалом, Файлами, Браузером, Скриншотом (flameshot), подменю «Окна» и «Репозитории» (VS Code с нужными репо);
 - **автофиксы**: сброс трещотки при сне мыши и развал привязок после suspend ПК чинятся сами (systemd);
 - средний клик, боковые кнопки, колесо, DPI, хаптика — настраиваются через [Solaar](https://github.com/pwr-Solaar/Solaar) (GUI в трее / CLI).
 
 ## Требования
 
-- Ubuntu 22.04+ (KDE, **X11**; установщик сам определяет версию и отличия);
+- Ubuntu 22.04+ (KDE; **X11 или Wayland** — установщик сам определяет версию и отличия);
 - мышь спарена по Bluetooth (или Logi Bolt);
 - доступ в интернет (GitHub, PyPI, conda-forge, apt) и sudo.
 
-### Отличия по версиям Ubuntu (учтено в install.sh)
+### Отличия по версиям и сессиям (учтено в install.sh)
 
-| Версия | Что отличается | Как обрабатывается |
+| Версия / сессия | Что отличается | Как обрабатывается |
 |---|---|---|
 | 22.04 (jammy) | В системной libstdc++ нет GLIBCXX_3.4.32 — Kando 3.x не стартует; пакет FUSE называется `libfuse2` | Ставится libstdc++-shim из conda-forge, wrapper подставляет его через LD_PRELOAD |
 | 24.04 (noble) и новее | GLIBCXX_3.4.32 уже в системе; FUSE-пакет переименован в `libfuse2t64` | Shim не скачивается, wrapper сам пропускает LD_PRELOAD; ставится `libfuse2t64` |
-| Любая, Wayland-сессия | Жесты Solaar не работают (только X11); Wayland — дефолт на свежих установках 24.04+ | Установщик предупреждает; выберите X11-сессию на экране входа |
+| **KDE Wayland, KWin < 5.25** (22.04) | У KWin нет `workspace.cursorPos`, а в KWin 5 он ещё и передаёт класс окна не тем типом — родной скрипт Kando падает, меню по кнопке не открывается | Ставится сервис **mx4-cursor-pos**: патчит скрипт Kando и сам находит курсор (через прозрачный layer-shell) |
+| KDE Wayland, KWin ≥ 5.25 (24.04, Plasma 5.27) и Plasma 6 | Позиция курсора в KWin есть; в KWin 5.24 класс окна передаётся не тем типом (в 5.27 не проверял) | Скрипт патчится так же; при наличии `workspace.cursorPos` используется родная ветка Kando |
 | Plasma 6 (24.04+ бэкпорты, 26.04) | Нет дефолтных Ctrl+F10 (Present Windows) и Ctrl+F8 — в Plasma 6 их заменил Overview | Установщик предупреждает; после установки поправьте в `~/.config/solaar/rules.yaml` жесты вверх/вниз под свои комбинации |
 
 ## Установка
@@ -49,6 +50,9 @@ solaar config "MX Master 4" reprogrammable-keys "Middle Button" "Mouse Middle Bu
 systemctl --user status solaar.service     # active
 solaar config "MX Master 4" divert-keys    # Mouse Gesture Button и Haptic = «Перенаправлено»
 systemctl --user list-timers mx4-ratchet*  # таймер трещотки
+# только Wayland:
+systemctl --user status mx4-cursor-pos     # active (running); в X11 — inactive, это норма
+mx4-cursor-pos --probe                     # текущая позиция курсора, например «1202 625  (18 мс)»
 ```
 
 Дальше — руками: жесты мышью, клик по силовой кнопке под большим пальцем → пирог-меню.
@@ -57,12 +61,13 @@ systemctl --user list-timers mx4-ratchet*  # таймер трещотки
 
 | Компонент | Файлы |
 |---|---|
-| Solaar 1.1.20 | `~/.local/venvs/solaar` (+ `websocket-client`), симлинк `~/.local/bin/solaar` |
-| Драйвер-обвязка | `~/.local/bin/{solaar-start,kando,kando-show-menu,mx4-fix-ratchet,mx4-resume-fix}` |
-| Systemd (user) | `~/.config/systemd/user/{solaar,mx4-ratchet.{service,timer},mx4-resume}.service` |
+| Solaar 1.1.20 | `~/.local/venvs/solaar` (+ `websocket-client`, `pywayland`), симлинк `~/.local/bin/solaar` |
+| Драйвер-обвязка | `~/.local/bin/{solaar-start,kando,kando-show-menu,mx4-fix-ratchet,mx4-resume-fix,mx4-cursor-pos}` |
+| Systemd (user) | `~/.config/systemd/user/{solaar,mx4-ratchet.{service,timer},mx4-resume,mx4-cursor-pos}.service` |
 | Автозапуск | `~/.config/autostart/{solaar,kando}.desktop` |
 | Конфиги | `~/.config/solaar/rules.yaml`, `~/.config/kando/{menus,config}.json` |
 | Kando | `~/Applications/Kando-3.0.1-x86_64.AppImage` + `~/lib/conda` (libstdc++) |
+| Wayland-протоколы | `wayland-protocols/*.xml` в репозитории → генерируется `pywayland/protocol/wlr_layer_shell_unstable_v1.py` в venv |
 | Root | `/etc/udev/rules.d/99-solaar-uinput.rules`, `/usr/lib/systemd/system-sleep/mx4-resume.hook` |
 
 Существующие конфиги перед заменой бэкапятся в `~/backup/mx4-install-<дата>/`.
@@ -70,7 +75,12 @@ systemctl --user list-timers mx4-ratchet*  # таймер трещотки
 ## Как это работает
 
 - **Solaar** (user-сервис `solaar.service`) держит HID++ сессию с мышью: правила жестов (`rules.yaml`) и синтез клавиш через `/dev/uinput` (на него выдаются права udev-правилом). Жест срабатывает при отпускании кнопки.
-- **Kando** поднимается автозапуском; его меню открывается скриптом `kando-show-menu` через WebSocket IPC (порт динамический, `~/.config/kando/ipc-info.json`) — без загрузки второго экземпляра Electron. Триггер — правило Solaar на клик haptic-кнопки (она переведена в режим «Жесты мышью»).
+- **Kando** поднимается автозапуском через wrapper `~/.local/bin/kando`; его меню открывается скриптом `kando-show-menu` через WebSocket IPC (порт динамический, `~/.config/kando/ipc-info.json`) — без загрузки второго экземпляра Electron. Триггер — правило Solaar на клик haptic-кнопки (она переведена в режим «Жесты мышью»).
+- **Меню в Wayland (mx4-cursor-pos).** Kando в Wayland-сессии спрашивает позицию курсора у KWin через скрипт `~/.config/kando/session/kwin_scripts/get-info.js`. В KWin 5.24 этот скрипт падает (`workspace.cursorPos` не существует), и меню не открывается. Сервис `mx4-cursor-pos` (запускает его wrapper Kando) делает две вещи:
+  1. патчит `get-info.js` (Kando перезаписывает файл при каждом своём старте — сервис возвращает патч за ~1 с): если `workspace.cursorPos` нет, скрипт лишь передаёт сервису заголовок и класс активного окна;
+  2. по этому вызову сервис узнаёт позицию курсора и сам вызывает `menu.kando.Kando.sendWMInfo` — то, что в родном скрипте делает KWin.
+
+  Позиция курсора: на каждый монитор на 20–70 мс натягивается невидимый слой поверх всего; KWin сам сообщает координаты указателя внутри того слоя, где стоит курсор. Почему скрипт не делает всё сам: Kando останавливает скрипт сразу после запуска, асинхронный ответ в него не успевает, а синхронный вызов заблокировал бы KWin, пока сервис ждёт от него же обработки этого слоя. Журнал: `journalctl --user -u mx4-cursor-pos`. В X11-сессии сервис сразу завершается — там Kando работает своим X11-бэкендом.
 - **Трещотка**: режим хранится в мыши и сбрасывается при её сне — `mx4-ratchet.timer` раз в 2 минуты проверяет и возвращает (пишет только при расхождении).
 - **Suspend**: слушатель Solaar умирает на disconnect мыши, а мышь сбрасывает divert-режимы. Хук `/usr/lib/systemd/system-sleep/mx4-resume.hook` после пробуждения запускает `mx4-resume.service`: перезапуск Solaar, пере-применение divert-режимов, страховка Kando. Журнал: `/tmp/mx4-resume.log`.
 
@@ -82,8 +92,10 @@ GUI: трей → Settings (или `kando --settings`), вкладка Menus. П
 
 ## Известные особенности
 
-- Жесты требуют запущенный `solaar.service` и X11; на Wayland не работают.
-- Имена клавиш в `rules.yaml` — строго X11-keysyms (`Control_L`, `Alt_L`, …), порядок правил — от специфичных к общим: клик-правила обязаны называть кнопку (`[Mouse Gesture Button]`, `[Haptic]`), пустой `[]` съест клик любой кнопки.
+- **Kando в Wayland запускать через wrapper** (`~/.local/bin/kando`, так и делает автозапуск) — он стартует сервис `mx4-cursor-pos`. Запущенный напрямую AppImage в Wayland-сессии на KWin < 5.25 меню по кнопке не откроет.
+- **Смещение меню в Wayland.** Окно Kando позиционирует композитор, а не Kando: KWin центрирует его в рабочей области, и пирог оказывается чуть выше курсора (при панели 52 px внизу — на 26 px). Меню при этом на нужном мониторе.
+- **Жесты в Wayland.** Клавиши, синтезированные через `/dev/uinput` (так работает KeyPress в Solaar), KWin обрабатывает: проверено подачей Ctrl+F10 с виртуальной клавиатуры — шорткат сработал. Сам жест кнопкой в Wayland-сессии не проверял; в X11 работает.
+- Жесты требуют запущенный `solaar.service`. Имена клавиш в `rules.yaml` — строго X11-keysyms (`Control_L`, `Alt_L`, …), порядок правил — от специфичных к общим: клик-правила обязаны называть кнопку (`[Mouse Gesture Button]`, `[Haptic]`), пустой `[]` съест клик любой кнопки.
 - Kando 3.0.1 на Ubuntu 22.04 требует GLIBCXX_3.4.32 — ставится shim из conda-forge (п.4 установщика). На свежих дистрибутивах не нужен.
 - Средний клик слетает двумя независимыми способами: `divert-keys "Middle Button"` должно быть «Обычное», `reprogrammable-keys "Middle Button"` — «Mouse Middle Button».
 - logiops не ставить параллельно с Solaar — конфликтуют за hidraw.
@@ -99,5 +111,6 @@ bash uninstall.sh --full   # всё, включая venv/AppImage/root-файл�
 
 - [Solaar](https://github.com/pwr-Solaar/Solaar) · [правила Solaar](https://github.com/pwr-Solaar/Solaar/blob/master/docs/rules.md) · [issue по MX Master 4](https://github.com/pwr-Solaar/Solaar/issues/2964)
 - [Kando](https://github.com/kando-menu/kando) · [IPC-интерфейс](https://kando.menu/ipc-interface)
+- [pywayland](https://github.com/flacjacket/pywayland) · [wlr-layer-shell](https://github.com/swaywm/wlr-protocols/blob/master/unstable/wlr-layer-shell-unstable-v1.xml)
 - [logiops TESTED.md](https://github.com/PixlOne/logiops/blob/master/TESTED.md)
 - [ArchWiki: Logitech MX Master](https://wiki.archlinux.org/title/Logitech_MX_Master)

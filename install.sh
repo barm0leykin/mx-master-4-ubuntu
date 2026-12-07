@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Установка связки Logitech MX Master 4 на Ubuntu 22.04 (KDE, X11):
+# Установка связки Logitech MX Master 4 на Ubuntu 22.04+ (KDE Plasma, X11 или Wayland):
 #   Solaar 1.1.20 (жесты, правила) + Kando (радиальное меню на haptic-кнопке)
-#   + авто-фиксы (сброс трещотки, восстановление после suspend).
+#   + авто-фиксы (сброс трещотки, восстановление после suspend)
+#   + в KDE Wayland на KWin < 5.25 — сервис mx4-cursor-pos (меню Kando у курсора).
 # Запуск: bash install.sh   (sudo спросит пароль для системной части)
 # Повторный запуск безопасен (идемпотентно, существующие конфиги бэкапятся).
 # =============================================================================
@@ -19,8 +20,8 @@ warn() { echo -e "\033[1;33m[!]\033[0m $*" >&2; }
 [ "$(id -u)" -eq 0 ] && { warn "Запускать от обычного пользователя, sudo спросит сам."; exit 1; }
 . /etc/os-release
 log "ОС: $PRETTY_NAME"
-if [ "${XDG_SESSION_TYPE:-}" != "x11" ]; then
-    warn "Сессия должна быть X11 (текущая: ${XDG_SESSION_TYPE:-неизвестно}). Жесты Solaar на Wayland не работают — выберите X11-сессию на экране входа."
+if [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+    log "Сессия Wayland: меню Kando будет открываться через сервис mx4-cursor-pos (в X11 он не нужен)."
 fi
 PLASMA_VER="$(plasmashell --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)"
 if [ -n "$PLASMA_VER" ] && [ "${PLASMA_VER%%.*}" -ge 6 ]; then
@@ -56,13 +57,30 @@ sed -e "s|__USER__|$USER|g" -e "s|__UID__|$(id -u)|g" \
 sudo install -m 755 /tmp/mx4-resume.hook /usr/lib/systemd/system-sleep/mx4-resume.hook
 rm -f /tmp/mx4-resume.hook
 
-# --- 2. Solaar 1.1.20 (venv) -------------------------------------------------
-log "2/8 Solaar 1.1.20 в ~/.local/venvs/solaar"
+# --- 2. Solaar 1.1.20 (venv) + pywayland --------------------------------------
+log "2/8 Solaar 1.1.20 в ~/.local/venvs/solaar (+ pywayland для Wayland-помощника)"
 [ -d ~/.local/venvs/solaar ] || python3 -m venv --system-site-packages ~/.local/venvs/solaar
-~/.local/venvs/solaar/bin/pip install --quiet --upgrade solaar websocket-client
+~/.local/venvs/solaar/bin/pip install --quiet --upgrade solaar websocket-client 'pywayland>=0.4.19,<0.5'
 mkdir -p ~/.local/bin
 ln -sf ~/.local/venvs/solaar/bin/solaar ~/.local/bin/solaar
 log "   $(~/.local/bin/solaar --version)"
+
+# Модуль wlr-layer-shell для mx4-cursor-pos (меню Kando в KDE Wayland): сервис узнаёт
+# позицию курсора через прозрачный layer-shell. В pywayland есть только базовые протоколы,
+# поэтому модуль генерируем его же сканером из XML в wayland-protocols/ и кладём рядом.
+generate_layer_shell() {
+    local py=~/.local/venvs/solaar/bin/python3 proto_dir tmp
+    proto_dir="$("$py" -c 'import os, pywayland; print(os.path.join(os.path.dirname(pywayland.__file__), "protocol"))')" || return 1
+    "$py" -c 'import pywayland.protocol.wlr_layer_shell_unstable_v1' 2>/dev/null && return 0
+    log "   генерирую pywayland/protocol/wlr_layer_shell_unstable_v1.py"
+    tmp=$(mktemp -d) || return 1
+    ~/.local/venvs/solaar/bin/pywayland-scanner -i "$REPO_DIR/wayland-protocols/wayland.xml" \
+        "$REPO_DIR/wayland-protocols/xdg-shell.xml" "$REPO_DIR/wayland-protocols/wlr-layer-shell-unstable-v1.xml" \
+        -o "$tmp" 2>/dev/null
+    cp "$tmp/wlr_layer_shell_unstable_v1.py" "$proto_dir/" && rm -rf "$tmp"
+    "$py" -c 'import pywayland.protocol.wlr_layer_shell_unstable_v1' 2>/dev/null
+}
+generate_layer_shell || warn "Не получился модуль wlr-layer-shell: в Wayland-сессии меню Kando работать не будет (в X11 не нужно)."
 
 # --- 3. Kando AppImage --------------------------------------------------------
 log "3/8 Kando $KANDO_VERSION (AppImage)"
@@ -116,6 +134,9 @@ log "7/8 Запуск сервисов"
 systemctl --user daemon-reload
 systemctl --user enable --now mx4-ratchet.timer >/dev/null 2>&1
 systemctl --user start solaar.service
+# Wayland-помощник меню Kando: обычно его запускает обёртка kando, здесь — чтобы работал
+# и с уже запущенным Kando. В X11-сессии юнит сразу завершается.
+systemctl --user start --no-block mx4-cursor-pos.service 2>/dev/null || true
 sleep 6
 
 # --- 8. Настройки мыши (диверсия кнопок) ---------------------------------------

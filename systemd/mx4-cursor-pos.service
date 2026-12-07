@@ -1,0 +1,13 @@
+[Unit]
+Description=MX Master 4: позиция курсора для меню Kando в KDE Wayland (KWin < 5.25)
+# Запускается обёрткой ~/.local/bin/kando (systemctl --user start --no-block): помощник нужен
+# только вместе с Kando и только в Wayland. В X11-сессии сервис сам завершается (exit 0).
+# WantedBy не используется: в Plasma 5 graphical-session.target не активен.
+StartLimitIntervalSec=0
+
+[Service]
+Type=dbus
+BusName=org.mx4.CursorPos
+ExecStart=%h/.local/bin/mx4-cursor-pos
+Restart=on-failure
+RestartSec=3
